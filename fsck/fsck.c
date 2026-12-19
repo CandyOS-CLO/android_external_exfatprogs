@@ -59,6 +59,7 @@ static struct option opts[] = {
 	{"help",	no_argument,	NULL,	'h' },
 	{"?",		no_argument,	NULL,	'?' },
 	{"ignore-bad-fs",	no_argument,	NULL,	'b' },
+	{"progress",	no_argument,	NULL,	'P' },
 	{NULL,		0,		NULL,	 0  }
 };
 
@@ -72,6 +73,7 @@ static void usage(char *name)
 	fprintf(stderr, "\t-a                   Repair automatically\n");
 	fprintf(stderr, "\t-b | --ignore-bad-fs Try to recover even if exfat is not found\n");
 	fprintf(stderr, "\t-s | --rescue        Assign orphaned clusters to files\n");
+	fprintf(stderr, "\t-P | --progress      Show progress bar\n");
 	fprintf(stderr, "\t-V | --version       Show version\n");
 	fprintf(stderr, "\t-v | --verbose       Print debug\n");
 	fprintf(stderr, "\t-h | --help          Show help\n");
@@ -167,6 +169,8 @@ static int check_clus_chain(struct exfat_de_iter *de_iter, int stream_idx,
 					     clus))
 				return -EINVAL;
 		}
+		if (exfat_fsck.options & FSCK_OPTS_PROGRESS_BAR)
+			progress_update(&exfat_fsck.progress_bar, 1);
 
 		/* This cluster is allocated or not */
 		if (exfat_get_inode_next_clus(exfat, node, clus, &next))
@@ -245,13 +249,11 @@ static int root_check_clus_chain(struct exfat *exfat,
 				 struct exfat_inode *node,
 				 clus_t *clus_count)
 {
-	clus_t clus, next, prev = EXFAT_EOF_CLUSTER;
+	clus_t clus = node->first_clus, next, prev = EXFAT_EOF_CLUSTER;
 
+	*clus_count = 0;
 	if (!exfat_heap_clus(exfat, node->first_clus))
 		goto out_trunc;
-
-	clus = node->first_clus;
-	*clus_count = 0;
 
 	do {
 		if (exfat_bitmap_get(exfat->alloc_bitmap, clus)) {
@@ -952,7 +954,7 @@ skip_dset:
 			break;
 		if (need_delete) {
 			exfat_de_iter_get_dirty(iter, i, &dentry);
-			dentry->type &= EXFAT_DELETE;
+			dentry->type = EXFAT_DELETE;
 		}
 	}
 	*skip_dentries = i;
@@ -996,6 +998,7 @@ static int read_bitmap(struct exfat *exfat)
 		.in.param	= NULL,
 	};
 	struct exfat_dentry *dentry;
+	uint64_t map_size, need_map_size;
 	int retval;
 
 	retval = exfat_lookup_dentry_set(exfat, exfat->root, &filter);
@@ -1007,16 +1010,32 @@ static int read_bitmap(struct exfat *exfat)
 			le32_to_cpu(dentry->bitmap_start_clu),
 			le64_to_cpu(dentry->bitmap_size));
 
+	/* Validate on-disk bitmap size and required size */
+	map_size = le64_to_cpu(dentry->bitmap_size);
+	need_map_size = DIV_ROUND_UP(exfat->clus_count, 8);
+	if (map_size != need_map_size &&
+		exfat_repair_ask(&exfat_fsck, ER_DE_BITMAP,
+				"ERROR: invalid bitmap size. %lld", map_size)) {
+		dentry->bitmap_size = cpu_to_le64(need_map_size);
+		if (pwrite(exfat->blk_dev->dev_fd, dentry, DENTRY_SIZE,
+				filter.out.dev_offset) != DENTRY_SIZE) {
+			exfat_err("failed to write bitmap dentry\n");
+			return -EIO;
+		}
+	}
+
 	if (le64_to_cpu(dentry->bitmap_size) <
 			DIV_ROUND_UP(exfat->clus_count, 8)) {
 		exfat_err("invalid size of allocation bitmap. 0x%" PRIx64 "\n",
 				le64_to_cpu(dentry->bitmap_size));
-		return -EINVAL;
+		retval = -EINVAL;
+		goto out;
 	}
 	if (!exfat_heap_clus(exfat, le32_to_cpu(dentry->bitmap_start_clu))) {
 		exfat_err("invalid start cluster of allocate bitmap. 0x%x\n",
 				le32_to_cpu(dentry->bitmap_start_clu));
-		return -EINVAL;
+		retval = -EINVAL;
+		goto out;
 	}
 
 	exfat->disk_bitmap_clus = le32_to_cpu(dentry->bitmap_start_clu);
@@ -1026,14 +1045,14 @@ static int read_bitmap(struct exfat *exfat)
 			       le32_to_cpu(dentry->bitmap_start_clu),
 			       DIV_ROUND_UP(exfat->disk_bitmap_size,
 					    exfat->clus_size));
-	free(filter.out.dentry_set);
-
 	if (exfat_read(exfat->blk_dev->dev_fd, exfat->disk_bitmap,
 			exfat->disk_bitmap_size,
 			exfat_c2o(exfat, exfat->disk_bitmap_clus)) !=
 			(ssize_t)exfat->disk_bitmap_size)
-		return -EIO;
-	return 0;
+		retval = -EIO;
+out:
+	free(filter.out.dentry_set);
+	return retval;
 }
 
 static int decompress_upcase_table(const __le16 *in_table, size_t in_len,
@@ -1291,6 +1310,57 @@ out:
 	return retval;
 }
 
+/*
+ * Checks whether there are other directory entries following the unused
+ * directory entries. If so, sets the unused directory entries to the deleted
+ * directory entries(Type 0x7F).
+ */
+static int check_unused_dentry(struct exfat_de_iter *de_iter,
+		struct exfat_inode *dir)
+{
+	int ret, i;
+	struct exfat_dentry *dentry;
+	int num_unused = 1;
+
+	while (1) {
+		exfat_de_iter_advance(de_iter, 1);
+		ret = exfat_de_iter_get(de_iter, 0, &dentry);
+		if (ret == EOF)
+			return 0;
+		else if (ret) {
+			fsck_err(dir->parent, dir,
+				"failed to get a dentry. %d\n", ret);
+			return ret;
+		}
+
+		if (dentry->type != EXFAT_LAST)
+			break;
+
+		num_unused++;
+	}
+
+	if (!repair_file_ask(de_iter, NULL, ER_DE_UNUSED,
+			    "other entry(type: 0x%02X) follows unused entry",
+			    dentry->type))
+		return -EINVAL;
+
+	ret = exfat_de_iter_revert(de_iter, num_unused);
+	if (ret < 0) {
+		fsck_err(dir->parent, dir,
+			"failed to revert %d dentries. %d\n", num_unused, ret);
+		return ret;
+	}
+
+	for (i = 0; i < num_unused; i++) {
+		exfat_de_iter_get_dirty(de_iter, 0, &dentry);
+		dentry->type = EXFAT_DELETE;
+		if (i != num_unused - 1)
+			exfat_de_iter_advance(de_iter, 1);
+	}
+
+	return 1;
+}
+
 static int read_children(struct exfat_fsck *fsck, struct exfat_inode *dir)
 {
 	struct exfat *exfat = fsck->exfat;
@@ -1347,6 +1417,15 @@ static int read_children(struct exfat_fsck *fsck, struct exfat_inode *dir)
 			}
 			break;
 		case EXFAT_LAST:
+			ret = check_unused_dentry(de_iter, dir);
+			if (ret < 0) {
+				exfat_stat.error_count++;
+				break;
+			} else if (ret) {
+				exfat_stat.error_count++;
+				exfat_stat.fixed_count++;
+				break;
+			}
 			goto out;
 		case EXFAT_VOLUME:
 		case EXFAT_BITMAP:
@@ -1363,7 +1442,7 @@ static int read_children(struct exfat_fsck *fsck, struct exfat_inode *dir)
 				struct exfat_dentry *dentry;
 
 				exfat_de_iter_get_dirty(de_iter, 0, &dentry);
-				dentry->type &= EXFAT_DELETE;
+				dentry->type = EXFAT_DELETE;
 			}
 			break;
 		}
@@ -1695,6 +1774,18 @@ static void exfat_show_info(struct exfat_fsck *fsck, const char *dev_name)
 			exfat_stat.fixed_count);
 }
 
+static clus_t count_bitmap_set_bits(struct exfat *exfat)
+{
+	clus_t count = 0;
+	size_t i, bytes = exfat->disk_bitmap_size;
+
+	for (i = 0; i + sizeof(uint32_t) <= bytes; i += sizeof(uint32_t))
+		count += __builtin_popcount(*(uint32_t *)(exfat->disk_bitmap + i));
+	for (; i < bytes; i++)
+		count += __builtin_popcount(exfat->disk_bitmap[i]);
+	return count;
+}
+
 int main(int argc, char * const argv[])
 {
 	struct fsck_user_input ui;
@@ -1703,6 +1794,7 @@ int main(int argc, char * const argv[])
 	struct exfat_inode *root;
 	int c, ret, exit_code;
 	bool version_only = false;
+	clus_t used_clus_count;
 
 	memset(&ui, 0, sizeof(ui));
 	memset(&bd, 0, sizeof(bd));
@@ -1713,7 +1805,7 @@ int main(int argc, char * const argv[])
 		exfat_err("failed to init locale/codeset\n");
 
 	opterr = 0;
-	while ((c = getopt_long(argc, argv, "arynpbsVvh", opts, NULL)) != EOF) {
+	while ((c = getopt_long(argc, argv, "arynpbsPVvh", opts, NULL)) != EOF) {
 		switch (c) {
 		case 'n':
 			if (ui.options & FSCK_OPTS_REPAIR_ALL)
@@ -1742,6 +1834,9 @@ int main(int argc, char * const argv[])
 		case 's':
 			ui.options |= FSCK_OPTS_RESCUE_CLUS;
 			break;
+		case 'P':
+			ui.options |= FSCK_OPTS_PROGRESS_BAR;
+			break;
 		case 'V':
 			version_only = true;
 			break;
@@ -1757,7 +1852,8 @@ int main(int argc, char * const argv[])
 	}
 
 	show_version();
-	if (optind != argc - 1)
+	if (optind != argc - 1 ||
+	    (ui.options & FSCK_OPTS_REPAIR_ASK && ui.options & FSCK_OPTS_PROGRESS_BAR))
 		usage(argv[0]);
 
 	if (version_only)
@@ -1816,6 +1912,11 @@ int main(int argc, char * const argv[])
 	if (ret) {
 		exfat_err("failed to verify root directory.\n");
 		goto out;
+	}
+
+	if (exfat_fsck.options & FSCK_OPTS_PROGRESS_BAR) {
+		used_clus_count = count_bitmap_set_bits(exfat_fsck.exfat);
+		progress_init(&exfat_fsck.progress_bar, 0, used_clus_count, 0);
 	}
 
 	exfat_debug("verifying directory entries...\n");
